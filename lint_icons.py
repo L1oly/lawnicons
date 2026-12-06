@@ -2,6 +2,7 @@
 import argparse
 import json
 import logging
+import math
 import re
 import sys
 import time
@@ -14,12 +15,27 @@ from pathlib import Path
 from typing import Callable, List, Dict, Optional, Any, Type
 
 try:
-    from svgelements import SVG, Path as SVGPath
+    from svgelements import (
+        SVG,
+        Path as SVGPath,
+        SimpleLine,
+        Polyline,
+        Polygon,
+        Rect,
+        Circle,
+        Ellipse,
+    )
     HAS_SVGELEMENTS = True
 except ImportError:
     HAS_SVGELEMENTS = False
     SVG = None
     SVGPath = None
+    SimpleLine = None
+    Polyline = None
+    Polygon = None
+    Rect = None
+    Circle = None
+    Ellipse = None
 
 # --- Configuration ---
 logging.basicConfig(format='%(levelname)s: %(message)s', level=logging.INFO)
@@ -585,6 +601,228 @@ class C08Outcomes:
     BAD_CAP = Outcome("BAD_CAP", "Wrong stroke-linecap", "rounded caps: no")
 
 
+_C08_SAMPLE_STEP = 3.0
+_C08_COVER_MARGIN = 1.0
+
+
+def _c08_number(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _c08_seg_points(seg: Any) -> list[tuple[float, float, float]]:
+    # CubicBezier.length() is very slow in svgelements; the bbox is enough here.
+    try:
+        bbox = seg.bbox()
+        span = math.hypot(bbox[2] - bbox[0], bbox[3] - bbox[1])
+    except Exception:
+        try:
+            p0, p1 = seg.point(0), seg.point(1)
+            span = math.hypot(p1.x - p0.x, p1.y - p0.y)
+        except Exception:
+            span = 0.0
+
+    count = max(2, min(200, int(span / _C08_SAMPLE_STEP) + 1))
+    points = []
+    for i in range(count + 1):
+        try:
+            p = seg.point(i / count)
+        except Exception:
+            return []
+        points.append((float(p.x), float(p.y), i / count))
+    return points
+
+
+def _c08_make_seg(sid: int, points: list, sw: float,
+                  conn_start: bool, conn_end: bool) -> tuple:
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    length = math.hypot(points[-1][0] - points[0][0],
+                        points[-1][1] - points[0][1])
+    return (sid, points, sw, conn_start, conn_end,
+            (min(xs), min(ys), max(xs), max(ys)), length)
+
+
+def _c08_collect(el: Any, owner: int) -> tuple[list, list]:
+    """Collect free ends and sampled strokes for one SVG element."""
+    ends: list = []
+    segments: list = []
+    values = getattr(el, 'values', {}) or {}
+    sw = _c08_number(values.get('stroke-width'))
+    cap = str(values.get('stroke-linecap', 'butt') or 'butt').strip().lower()
+
+    if isinstance(el, SVGPath):
+        for sub_idx, (sub_segs, closed) in enumerate(_path_subpaths(el)):
+            real = [s for s in sub_segs if s.__class__.__name__ != 'Move']
+            sids: list[int] = []
+            for j, seg in enumerate(real):
+                points = _c08_seg_points(seg)
+                if not points:
+                    continue
+                sid = owner * 1000000 + sub_idx * 1000 + j
+                segments.append(_c08_make_seg(
+                    sid, points, sw,
+                    closed or j > 0,
+                    closed or j < len(real) - 1,
+                ))
+                sids.append(sid)
+            if not closed and sids:
+                ends.append((float(real[0].start.x), float(real[0].start.y),
+                             cap, sids[0], True))
+                ends.append((float(real[-1].end.x), float(real[-1].end.y),
+                             cap, sids[-1], False))
+
+    elif isinstance(el, SimpleLine):
+        points = _c08_seg_points(el)
+        if points:
+            sid = owner * 1000000
+            segments.append(_c08_make_seg(sid, points, sw, False, False))
+            ends.append((points[0][0], points[0][1], cap, sid, True))
+            ends.append((points[-1][0], points[-1][1], cap, sid, False))
+
+    elif isinstance(el, Polyline):
+        points_attr = list(getattr(el, 'points', []) or [])
+        sids: list[int] = []
+        for j, (a, b) in enumerate(zip(points_attr, points_attr[1:])):
+            class _Segment:
+                def length(self):
+                    return math.hypot(b.x - a.x, b.y - a.y)
+
+                def point(self, t):
+                    return a * (1 - t) + b * t
+
+                def bbox(self):
+                    return (min(a.x, b.x), min(a.y, b.y),
+                            max(a.x, b.x), max(a.y, b.y))
+
+            points = _c08_seg_points(_Segment())
+            if points:
+                sid = owner * 1000000 + j
+                segments.append(_c08_make_seg(
+                    sid, points, sw, j > 0, j < len(points_attr) - 2))
+                sids.append(sid)
+        if sids:
+            ends.append((float(points_attr[0].x), float(points_attr[0].y),
+                         cap, sids[0], True))
+            ends.append((float(points_attr[-1].x), float(points_attr[-1].y),
+                         cap, sids[-1], False))
+
+    elif isinstance(el, (Circle, Ellipse, Rect, Polygon)):
+        points = _c08_seg_points(el)
+        if points:
+            sid = owner * 1000000
+            segments.append(_c08_make_seg(sid, points, sw, True, True))
+
+    return ends, segments
+
+
+def _c08_point_in_polygon(x: float, y: float, poly: list[tuple[float, float]]) -> bool:
+    inside = False
+    for i, (ax, ay) in enumerate(poly):
+        bx, by = poly[(i + 1) % len(poly)]
+        if (ay > y) != (by > y) and x < (bx - ax) * (y - ay) / (by - ay) + ax:
+            inside = not inside
+    return inside
+
+
+def _c08_near_edge(x: float, y: float, poly: list[tuple[float, float]],
+                   margin: float) -> bool:
+    for i, (ax, ay) in enumerate(poly):
+        bx, by = poly[(i + 1) % len(poly)]
+        dx, dy = bx - ax, by - ay
+        den = dx * dx + dy * dy
+        t = 0.0 if den == 0 else max(0.0, min(1.0,
+            ((x - ax) * dx + (y - ay) * dy) / den))
+        if math.hypot(x - (ax + t * dx), y - (ay + t * dy)) <= margin:
+            return True
+    return False
+
+
+def _c08_build_groups(segments: list) -> dict:
+    groups: dict = {}
+    for seg in segments:
+        groups.setdefault(seg[0] // 1000, []).append(seg)
+    for group in groups.values():
+        group.sort(key=lambda s: s[0] % 1000)
+    return groups
+
+
+def _c08_covered(x: float, y: float, segments: list, skip_sid: int,
+                 groups: dict) -> bool:
+    """Is the point covered by a stroke other than skip_sid?"""
+    for group in groups.values():
+        margin = group[0][2] / 2 + _C08_COVER_MARGIN
+
+        if group[0][3] and group[-1][4]:
+            poly = []
+            for seg in group:
+                poly.extend((p[0], p[1]) for p in seg[1])
+            if len(poly) >= 4:
+                xs, ys = zip(*poly)
+                if (min(xs) - margin <= x <= max(xs) + margin and
+                        min(ys) - margin <= y <= max(ys) + margin):
+                    if (_c08_point_in_polygon(x, y, poly) or
+                            _c08_near_edge(x, y, poly, margin)):
+                        return True
+
+        for sid, points, sw, conn_start, conn_end, bbox, length in group:
+            if sid == skip_sid:
+                continue
+            if (x < bbox[0] - margin or x > bbox[2] + margin or
+                    y < bbox[1] - margin or y > bbox[3] + margin):
+                continue
+            for px, py, t in points:
+                if math.hypot(px - x, py - y) <= margin:
+                    return True
+    return False
+
+
+def _c08_hidden(x: float, y: float, segments: list, by_sid: dict, groups: dict,
+                sid: int, at_start: bool) -> bool:
+    """End is hidden if it or its square-cap tip is inside another stroke."""
+    if _c08_covered(x, y, segments, sid, groups):
+        return True
+
+    seg = by_sid.get(sid)
+    if seg is None:
+        return False
+    points = seg[1]
+    if at_start:
+        dx = points[-1][0] - points[0][0]
+        dy = points[-1][1] - points[0][1]
+    else:
+        dx = points[0][0] - points[-1][0]
+        dy = points[0][1] - points[-1][1]
+    norm = math.hypot(dx, dy) or 1.0
+    reach = seg[2] / 2
+    qx, qy = x - dx / norm * reach, y - dy / norm * reach
+    return _c08_covered(qx, qy, segments, sid, groups)
+
+
+def _c08_uncovered_ends(svg_doc: Any) -> bool:
+    """Stage 2: detect exposed square/butt ends by geometry."""
+    ends: list = []
+    segments: list = []
+    for index, el in enumerate(svg_doc.elements()):
+        el_ends, el_segments = _c08_collect(el, index)
+        ends.extend(el_ends)
+        segments.extend(el_segments)
+
+    if not any(seg[2] > 0 for seg in segments):
+        return False
+
+    groups = _c08_build_groups(segments)
+    by_sid = {seg[0]: seg for seg in segments}
+    for x, y, cap, sid, at_start in ends:
+        if cap == 'round':
+            continue
+        if not _c08_hidden(x, y, segments, by_sid, groups, sid, at_start):
+            return True
+    return False
+
+
 @register_rule(
     id="C08",
     name="Rounding caps",
@@ -598,11 +836,10 @@ def rule_rounding_caps(ctx: CheckContext, max_speed: Speed) -> List[Finding]:
     root = ctx.xml_tree.getroot() if hasattr(ctx.xml_tree, 'getroot') else ctx.xml_tree
     findings: List[Finding] = []
 
-    # Explicit stroke-linecap only; inherited values are not flagged.
+    # Stage 1: explicit stroke-linecap only; inherited values are not flagged.
     stack = [root]
     while stack:
         el = stack.pop()
-        tag = el.tag.split('}')[-1]
 
         style_map = parse_style_attribute(el.get('style'))
         cap = el.get('stroke-linecap') or style_map.get('stroke-linecap')
@@ -613,7 +850,204 @@ def rule_rounding_caps(ctx: CheckContext, max_speed: Speed) -> List[Finding]:
         for child in el:
             stack.append(child)
 
+    # Stage 2 runs only when stage 1 found nothing.
+    if not findings and max_speed >= Speed.SLOW and ctx.svg_doc is not None:
+        if _c08_uncovered_ends(ctx.svg_doc):
+            findings.append(Finding(C08Outcomes.BAD_CAP))
+
     return findings
+
+
+_C09_MIN_TURN_DEG = 15.0
+_C09_COVER_MARGIN = 0.0
+
+
+def _c09_dense_points(seg: Any) -> list[tuple[float, float, float]]:
+    # Sample very close to both ends to get an accurate tangent at the join.
+    ts = (0.0, 0.002, 0.02, 0.2, 0.5, 0.8, 0.98, 0.998, 1.0)
+    points = []
+    for t in ts:
+        try:
+            p = seg.point(t)
+        except Exception:
+            return []
+        points.append((float(p.x), float(p.y), t))
+    return points
+
+
+def _c09_tangent(points: list, at_start: bool) -> Optional[tuple[float, float]]:
+    if len(points) < 2:
+        return None
+    if at_start:
+        ax, ay = points[0][:2]
+        bx, by = points[1][:2]
+    else:
+        ax, ay = points[-2][:2]
+        bx, by = points[-1][:2]
+    dx, dy = bx - ax, by - ay
+    norm = math.hypot(dx, dy)
+    if not norm:
+        return None
+    return dx / norm, dy / norm
+
+
+def _c09_join_info(prev_points: list, curr_points: list,
+                   sw: float) -> Optional[tuple]:
+    incoming = _c09_tangent(prev_points, False)
+    outgoing = _c09_tangent(curr_points, True)
+    if incoming is None or outgoing is None:
+        return None
+
+    # 0° is a smooth continuation; larger values are visible corners.
+    cos = max(-1.0, min(1.0,
+        incoming[0] * outgoing[0] + incoming[1] * outgoing[1]))
+    turn = math.degrees(math.acos(cos))
+    if turn < _C09_MIN_TURN_DEG:
+        return None
+
+    # The bisector of the two outward vectors points to the miter tip.
+    u = (-incoming[0], -incoming[1])
+    v = outgoing
+    bx, by = u[0] + v[0], u[1] + v[1]
+    norm = math.hypot(bx, by) or 1.0
+    half = math.radians(turn / 2)
+    reach = min(sw / 2 / max(math.sin(half), 0.1), sw * 2)
+    vx, vy = curr_points[0][:2]
+    return (vx, vy, vx + bx / norm * reach, vy + by / norm * reach, turn)
+
+
+def _c09_collect(el: Any, owner: int) -> tuple[list, list]:
+    """Collect sharp joins and sampled strokes for one stroked element."""
+    values = getattr(el, 'values', {}) or {}
+    stroke = values.get('stroke')
+    if stroke is None or str(stroke).strip().lower() == 'none':
+        return [], []
+
+    sw = _c08_number(values.get('stroke-width'))
+    join = str(values.get('stroke-linejoin', 'miter') or 'miter').strip().lower()
+
+    joins: list = []
+    segments: list = []
+
+    if isinstance(el, SVGPath):
+        for sub_idx, (sub_segs, closed) in enumerate(_path_subpaths(el)):
+            real = [s for s in sub_segs if s.__class__.__name__ != 'Move']
+            drawn = [s for s in real if s.__class__.__name__ != 'Close']
+            sids: list[int] = []
+            join_points: list = []
+            for j, seg in enumerate(drawn):
+                points = _c08_seg_points(seg)
+                dense = _c09_dense_points(seg)
+                if not points or not dense:
+                    continue
+                sid = owner * 1000000 + sub_idx * 1000 + j
+                segments.append(_c08_make_seg(
+                    sid, points, sw,
+                    closed or j > 0,
+                    closed or j < len(drawn) - 1,
+                ))
+                sids.append(sid)
+                join_points.append(dense)
+
+            pairs = []
+            if closed and len(join_points) > 1:
+                pairs.append((len(join_points) - 1, 0))
+            pairs.extend((i - 1, i) for i in range(1, len(join_points)))
+            for prev_i, curr_i in pairs:
+                info = _c09_join_info(join_points[prev_i],
+                                      join_points[curr_i], sw)
+                if info:
+                    joins.append((*info, join, sids[prev_i], sids[curr_i]))
+
+    elif isinstance(el, Polyline):
+        points_attr = list(getattr(el, 'points', []) or [])
+        sids: list[int] = []
+        join_points: list = []
+        for j, (a, b) in enumerate(zip(points_attr, points_attr[1:])):
+            class _Segment:
+                def bbox(self):
+                    return (min(a.x, b.x), min(a.y, b.y),
+                            max(a.x, b.x), max(a.y, b.y))
+
+                def point(self, t):
+                    return a * (1 - t) + b * t
+
+            points = _c08_seg_points(_Segment())
+            dense = _c09_dense_points(_Segment())
+            if not points or not dense:
+                continue
+            sid = owner * 1000000 + j
+            segments.append(_c08_make_seg(
+                sid, points, sw, j > 0, j < len(points_attr) - 2))
+            sids.append(sid)
+            join_points.append(dense)
+        for i in range(1, len(join_points)):
+            info = _c09_join_info(join_points[i - 1], join_points[i], sw)
+            if info:
+                joins.append((*info, join, sids[i - 1], sids[i]))
+
+    elif isinstance(el, (Circle, Ellipse, Rect, Polygon)):
+        points = _c08_seg_points(el)
+        if points:
+            segments.append(_c08_make_seg(
+                owner * 1000000, points, sw, True, True))
+
+    return joins, segments
+
+
+def _c09_covered(x: float, y: float, segments: list, skip_sids: set,
+                 groups: dict) -> bool:
+    """Is the point covered by a stroke other than the two join segments?"""
+    for group in groups.values():
+        margin = group[0][2] / 2 + _C09_COVER_MARGIN
+
+        own_group = any(seg[0] in skip_sids for seg in group)
+        if not own_group and group[0][3] and group[-1][4]:
+            poly = []
+            for seg in group:
+                poly.extend((p[0], p[1]) for p in seg[1])
+            if len(poly) >= 4:
+                xs, ys = zip(*poly)
+                if (min(xs) - margin <= x <= max(xs) + margin and
+                        min(ys) - margin <= y <= max(ys) + margin):
+                    if (_c08_point_in_polygon(x, y, poly) or
+                            _c08_near_edge(x, y, poly, margin)):
+                        return True
+
+        for sid, points, sw, conn_start, conn_end, bbox, length in group:
+            if sid in skip_sids:
+                continue
+            if (x < bbox[0] - margin or x > bbox[2] + margin or
+                    y < bbox[1] - margin or y > bbox[3] + margin):
+                continue
+            for px, py, t in points:
+                if math.hypot(px - x, py - y) <= margin:
+                    return True
+    return False
+
+
+def _c09_visible_sharp_join(svg_doc: Any) -> bool:
+    """Stage 2: detect visible sharp joins by geometry."""
+    joins: list = []
+    segments: list = []
+    for index, el in enumerate(svg_doc.elements()):
+        el_joins, el_segments = _c09_collect(el, index)
+        joins.extend(el_joins)
+        segments.extend(el_segments)
+
+    if not any(seg[2] > 0 for seg in segments):
+        return False
+
+    groups = _c08_build_groups(segments)
+    for x, y, qx, qy, turn, join_type, sid_prev, sid_curr in joins:
+        if join_type == 'round':
+            continue
+        skip = {sid_prev, sid_curr}
+        if (_c09_covered(x, y, segments, skip, groups) or
+                _c09_covered(qx, qy, segments, skip, groups)):
+            continue
+        return True
+    return False
 
 
 class C09Outcomes:
@@ -633,6 +1067,7 @@ def rule_rounding_joints(ctx: CheckContext, max_speed: Speed) -> List[Finding]:
     root = ctx.xml_tree.getroot() if hasattr(ctx.xml_tree, 'getroot') else ctx.xml_tree
     findings: List[Finding] = []
 
+    # Stage 1: explicit stroke-linejoin only; inherited values are not flagged.
     stack = [root]
     while stack:
         el = stack.pop()
@@ -646,24 +1081,462 @@ def rule_rounding_joints(ctx: CheckContext, max_speed: Speed) -> List[Finding]:
         for child in el:
             stack.append(child)
 
+    # Stage 2 runs only when stage 1 found nothing.
+    if not findings and max_speed >= Speed.SLOW and ctx.svg_doc is not None:
+        if _c09_visible_sharp_join(ctx.svg_doc):
+            findings.append(Finding(C09Outcomes.BAD_JOIN))
+
     return findings
 
 
+# --- C10 stage 2: visible 90° corners ---
+C10_MIN_RADIUS = 6.0
+C10_EPS = 0.5
+C10_SHORT_LEG = 12.0
+C10_MIN_TURN = 88.0
+C10_MAX_TURN = 92.0
+C10_ALIGN_TOL = 20.0
+
+C10_LINE_NAMES = {'Line', 'SimpleLine', '_C10LineSegment'}
+C10_CURVE_NAMES = {'Arc', 'CubicBezier', 'QuadraticBezier'}
+
+
+class _C10LineSegment:
+    def __init__(self, a, b):
+        self.start = _c10_xy(a)
+        self.end = _c10_xy(b)
+
+    def point(self, t):
+        return (
+            self.start[0] * (1 - t) + self.end[0] * t,
+            self.start[1] * (1 - t) + self.end[1] * t,
+        )
+
+
+def _c10_xy(p):
+    if isinstance(p, tuple):
+        return p
+    return (float(p.x), float(p.y))
+
+
+def _c10_samples(seg, count=48):
+    points = []
+    for i in range(count + 1):
+        try:
+            points.append(_c10_xy(seg.point(i / count)))
+        except Exception:
+            return []
+    return points
+
+
+def _c10_length(seg):
+    points = _c10_samples(seg, 24)
+    return sum(math.hypot(b[0] - a[0], b[1] - a[1])
+               for a, b in zip(points, points[1:]))
+
+
+def _c10_endpoint(seg, at_start):
+    if hasattr(seg, 'start') and hasattr(seg, 'end'):
+        p = seg.start if at_start else seg.end
+        if callable(p):
+            p = p()
+        return _c10_xy(p)
+    points = _c10_samples(seg, 2)
+    return points[0] if at_start else points[-1]
+
+
+def _c10_closing_segment(segs):
+    """The straight segment drawn by Z, from last end to first start."""
+    segment = _C10LineSegment(_c10_endpoint(segs[-1], False),
+                              _c10_endpoint(segs[0], True))
+    if _c10_length(segment) < 0.1:
+        return None
+    return segment
+
+
+def _c10_prev_segment(segs, i, closed):
+    if closed and i == 0:
+        closing = _c10_closing_segment(segs)
+        if closing is not None:
+            return closing
+    return segs[i - 1]
+
+
+def _c10_incoming_segment(segs, a, b, closed):
+    if closed and b == 0:
+        closing = _c10_closing_segment(segs)
+        if closing is not None:
+            return closing
+    return segs[a]
+
+
+def _c10_adjacent_before(segs, i, closed):
+    if i <= 0:
+        if closed:
+            return _c10_closing_segment(segs)
+        return None
+    return segs[i - 1]
+
+
+def _c10_adjacent_after(segs, i, closed):
+    j = i + 1
+    if j < len(segs):
+        return segs[j]
+    if closed:
+        return segs[0]
+    return None
+
+
+def _c10_effective_leg_lengths(prev, curr, prev_adj, curr_adj):
+    """Count an adjacent rounding as part of the leg when present on both sides."""
+    prev_len = _c10_length(prev)
+    curr_len = _c10_length(curr)
+    if (prev_adj is not None and prev_adj.__class__.__name__ == 'Arc' and
+            curr_adj is not None and curr_adj.__class__.__name__ == 'Arc'):
+        prev_len += _c10_length(prev_adj)
+        curr_len += _c10_length(curr_adj)
+    return prev_len, curr_len
+
+
+def _c10_tangent(seg, at_start):
+    points = _c10_samples(seg, 24)
+    if len(points) < 2:
+        return None
+    if at_start:
+        a, b = points[0], points[1]
+    else:
+        a, b = points[-2], points[-1]
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    norm = math.hypot(dx, dy)
+    if not norm:
+        return None
+    return dx / norm, dy / norm
+
+
+def _c10_angle(u, v):
+    if u is None or v is None:
+        return 0.0
+    cos = max(-1.0, min(1.0, u[0] * v[0] + u[1] * v[1]))
+    return math.degrees(math.acos(cos))
+
+
+def _c10_intersect(p0, u, p1, v):
+    """Intersection of infinite lines p0+t*u and p1+s*v."""
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    det = v[0] * u[1] - u[0] * v[1]
+    if abs(det) < 1e-9:
+        return ((p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2)
+    t = (-dx * v[1] + v[0] * dy) / det
+    return (p0[0] + t * u[0], p0[1] + t * u[1])
+
+
+def _c10_curve_info(seg):
+    """Estimate radius of a curve that replaces a sharp corner."""
+    points = _c10_samples(seg)
+    if len(points) < 3:
+        return None
+
+    d0 = (points[1][0] - points[0][0], points[1][1] - points[0][1])
+    d1 = (points[-1][0] - points[-2][0], points[-1][1] - points[-2][1])
+    turn = _c10_angle(d0, d1)
+    if not C10_MIN_TURN < turn < C10_MAX_TURN:
+        return None
+
+    chord = (points[-1][0] - points[0][0], points[-1][1] - points[0][1])
+    chord_len = math.hypot(*chord)
+    if not chord_len:
+        return None
+
+    max_dev = 0.0
+    for p in points:
+        px, py = p[0] - points[0][0], p[1] - points[0][1]
+        dev = abs(chord[0] * py - chord[1] * px) / chord_len
+        max_dev = max(max_dev, dev)
+
+    denom = 1 - math.cos(math.radians(turn / 2))
+    if denom < 1e-6:
+        return None
+
+    if (seg.__class__.__name__ == 'Arc' and
+            hasattr(seg, 'rx') and hasattr(seg, 'ry')):
+        # Arc carries its radius explicitly; chord math distorts it when the
+        # corner is split across several arcs.
+        radius = min(float(seg.rx), float(seg.ry))
+    else:
+        radius = max_dev / denom
+    corner = _c10_intersect(points[0], d0, points[-1], d1)
+    return corner, radius, turn
+
+
+def _c10_subpaths(el):
+    if isinstance(el, SVGPath):
+        return [
+            ([s for s in sub
+              if s.__class__.__name__ not in ('Move', 'Close')],
+             closed, sub_idx)
+            for sub_idx, (sub, closed) in enumerate(_path_subpaths(el))
+        ]
+    if isinstance(el, Polyline):
+        pts = list(getattr(el, 'points', []) or [])
+        return [([_C10LineSegment(a, b) for a, b in zip(pts, pts[1:])], False, 0)]
+    if isinstance(el, Polygon):
+        pts = list(getattr(el, 'points', []) or [])
+        return [([_C10LineSegment(a, b) for a, b in zip(pts, pts[1:])], True, 0)]
+    return []
+
+
+def _c10_coverage_segments(doc):
+    """Sampled strokes with owner/subpath IDs, for coverage checks."""
+    coverage = []
+    for index, el in enumerate(doc.elements()):
+        _, segments = _c08_collect(el, index)
+        for sid, points, stroke_width, _cs, _ce, bbox, _c10_length in segments:
+            owner = sid // 1000000
+            sub_idx = (sid % 1000000) // 1000
+            coverage.append((owner, sub_idx, points, stroke_width, bbox))
+    return coverage
+
+
+def _c10_covered_by_other_subpath(x, y, skip, coverage):
+    """Is the point inside a stroke from a subpath not listed in skip?"""
+    for seg_owner, seg_sub, points, stroke_width, bbox in coverage:
+        if (seg_owner, seg_sub) in skip:
+            continue
+        # A stroke ending at this point is part of the same free-end
+        # junction, not a stroke covering the corner.
+        if points and (
+                math.hypot(points[0][0] - x, points[0][1] - y) <= 0.5 or
+                math.hypot(points[-1][0] - x, points[-1][1] - y) <= 0.5):
+            continue
+        margin = stroke_width / 2
+        if (x < bbox[0] - margin or x > bbox[2] + margin or
+                y < bbox[1] - margin or y > bbox[3] + margin):
+            continue
+        for px, py, _t in points:
+            if math.hypot(px - x, py - y) <= margin:
+                return True
+    return False
+
+
+def _c10_free_endpoint(item):
+    """Is this point a free end of its subpath (no in-path continuation)?"""
+    _owner, _sub, _seg, segs, closed, j, at_start, _point = item
+    if closed:
+        return False
+    if at_start:
+        return j == 0
+    return j == len(segs) - 1
+
+
+def _c10_is_bbox_corner(x, y, coverage, tol=1.0):
+    """Is the point at a corner of the whole drawn bounding box?"""
+    if not coverage:
+        return False
+    bboxes = [item[4] for item in coverage]
+    min_x = min(b[0] for b in bboxes)
+    min_y = min(b[1] for b in bboxes)
+    max_x = max(b[2] for b in bboxes)
+    max_y = max(b[3] for b in bboxes)
+    return ((abs(x - min_x) <= tol or abs(x - max_x) <= tol) and
+            (abs(y - min_y) <= tol or abs(y - max_y) <= tol))
+
+
+def _c10_cross_subpath_corners(line_items, coverage):
+    """Right angles formed by line ends from different subpaths."""
+    endpoints: dict = {}
+    for owner, sub_idx, seg, segs, closed, j in line_items:
+        for at_start, point in ((True, _c10_endpoint(seg, True)),
+                                (False, _c10_endpoint(seg, False))):
+            key = (round(point[0]), round(point[1]))
+            endpoints.setdefault(key, []).append(
+                (owner, sub_idx, seg, segs, closed, j, at_start, point))
+
+    bad = []
+    seen = set()
+    for items in endpoints.values():
+        directions = []
+        for it in items:
+            d = _c10_tangent(it[2], it[6])
+            directions.append(None if d is None else
+                              (d if it[6] else (-d[0], -d[1])))
+        for ai, a in enumerate(items):
+            for bi in range(ai + 1, len(items)):
+                b = items[bi]
+                if (a[0], a[1]) == (b[0], b[1]):
+                    continue
+                if not _c10_free_endpoint(a) or not _c10_free_endpoint(b):
+                    continue
+                if math.hypot(a[7][0] - b[7][0],
+                              a[7][1] - b[7][1]) > 0.5:
+                    continue
+
+                da = _c10_tangent(a[2], a[6])
+                db = _c10_tangent(b[2], b[6])
+                if da is None or db is None:
+                    continue
+                if not a[6]:
+                    da = (-da[0], -da[1])
+                if not b[6]:
+                    db = (-db[0], -db[1])
+                turn = _c10_angle(da, db)
+                if not C10_MIN_TURN < turn < C10_MAX_TURN:
+                    continue
+
+                # A third line continuing straight through the point makes
+                # this a T-junction; its rounding is not visible.
+                if any(ci != ai and ci != bi and directions[ci] is not None and
+                       (_c10_angle(da, directions[ci]) >= 175 or
+                        _c10_angle(db, directions[ci]) >= 175)
+                       for ci in range(len(items))):
+                    continue
+
+                adj_a = (_c10_adjacent_before(a[3], a[5], a[4]) if a[6] else
+                         _c10_adjacent_after(a[3], a[5], a[4]))
+                adj_b = (_c10_adjacent_before(b[3], b[5], b[4]) if b[6] else
+                         _c10_adjacent_after(b[3], b[5], b[4]))
+                len_a, len_b = _c10_effective_leg_lengths(
+                    a[2], b[2], adj_a, adj_b)
+                if min(len_a, len_b) <= C10_SHORT_LEG:
+                    continue
+
+                point = a[7]
+                skip = {(a[0], a[1]), (b[0], b[1])}
+                if (_c10_covered_by_other_subpath(
+                        point[0], point[1], skip, coverage) and
+                        not _c10_is_bbox_corner(point[0], point[1], coverage)):
+                    continue
+                key = (round(point[0], 1), round(point[1], 1))
+                if key in seen:
+                    continue
+                seen.add(key)
+                bad.append((point[0], point[1], 0.0, turn))
+    return bad
+
+
+def _c10_analyze(doc):
+    bad = []
+    line_items = []
+    coverage = _c10_coverage_segments(doc)
+
+    for index, el in enumerate(doc.elements()):
+        values = getattr(el, 'values', {}) or {}
+        stroke = values.get('stroke')
+        if stroke is None or str(stroke).strip().lower() == 'none':
+            continue
+
+        for segs, closed, sub_idx in _c10_subpaths(el):
+            n = len(segs)
+            if not n:
+                continue
+
+            for j, seg in enumerate(segs):
+                if seg.__class__.__name__ in C10_LINE_NAMES:
+                    line_items.append((index, sub_idx, seg, segs, closed, j))
+
+            # A rounded 90° corner is one curve between two compatible lines.
+            for i, seg in enumerate(segs):
+                if n < 3 or seg.__class__.__name__ not in C10_CURVE_NAMES:
+                    continue
+                prev = _c10_prev_segment(segs, i, closed)
+                nxt = segs[(i + 1) % n]
+                if (prev.__class__.__name__ not in C10_LINE_NAMES or
+                        nxt.__class__.__name__ not in C10_LINE_NAMES):
+                    continue
+
+                prev_dir = _c10_tangent(prev, False)
+                next_dir = _c10_tangent(nxt, True)
+                expected = _c10_angle(prev_dir, next_dir)
+                if not C10_MIN_TURN < expected < C10_MAX_TURN:
+                    continue
+                if abs(_c10_angle(_c10_tangent(seg, True), prev_dir)) > C10_ALIGN_TOL:
+                    continue
+                if abs(_c10_angle(_c10_tangent(seg, False), next_dir)) > C10_ALIGN_TOL:
+                    continue
+
+                info = _c10_curve_info(seg)
+                if info is None:
+                    continue
+                _, radius, turn = info
+                if abs(turn - expected) > C10_ALIGN_TOL:
+                    continue
+                if radius >= C10_MIN_RADIUS - C10_EPS:
+                    continue
+                prev_len, nxt_len = _c10_effective_leg_lengths(
+                    prev, nxt,
+                    _c10_adjacent_before(segs, i, closed),
+                    _c10_adjacent_after(segs, (i + 1) % n, closed))
+                if min(prev_len, nxt_len) <= C10_SHORT_LEG:
+                    continue
+
+                corner = _c10_intersect(
+                    _c10_endpoint(prev, False), prev_dir,
+                    _c10_endpoint(nxt, True), next_dir)
+                if _c10_covered_by_other_subpath(
+                        corner[0], corner[1], {(index, sub_idx)}, coverage):
+                    continue
+                bad.append((corner[0], corner[1], radius, turn))
+
+            # A sharp 90° corner is two straight lines meeting directly.
+            pairs = []
+            if closed and n > 1:
+                pairs.append((n - 1, 0))
+                pairs.append((n - 1, n))
+            pairs.extend((i - 1, i) for i in range(1, n))
+            for a, b in pairs:
+                if b == n:
+                    curr = _c10_closing_segment(segs)
+                    if curr is None:
+                        continue
+                    prev = segs[a]
+                else:
+                    prev = _c10_incoming_segment(segs, a, b, closed)
+                    curr = segs[b]
+                if (prev.__class__.__name__ not in C10_LINE_NAMES or
+                        curr.__class__.__name__ not in C10_LINE_NAMES):
+                    continue
+                turn = _c10_angle(_c10_tangent(prev, False), _c10_tangent(curr, True))
+                if not C10_MIN_TURN < turn < C10_MAX_TURN:
+                    continue
+                prev_len, curr_len = _c10_effective_leg_lengths(
+                    prev, curr,
+                    _c10_adjacent_before(segs, a, closed),
+                    _c10_adjacent_after(segs, b, closed))
+                if min(prev_len, curr_len) <= C10_SHORT_LEG:
+                    continue
+                point = _c10_endpoint(curr, True)
+                if _c10_covered_by_other_subpath(
+                        point[0], point[1], {(index, sub_idx)}, coverage):
+                    continue
+                bad.append((point[0], point[1], 0.0, turn))
+
+    bad.extend(_c10_cross_subpath_corners(line_items, coverage))
+
+    deduped = []
+    seen = set()
+    for item in bad:
+        key = (round(item[0], 1), round(item[1], 1))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(item)
+    return deduped
+
+
 class C10Outcomes:
-    UNROUNDED = Outcome("UNROUNDED", "Unrounded corners", "90° corners: {value} px")
+    UNROUNDED = Outcome("UNROUNDED", "Unrounded corners", "unrounded 90° corners: yes")
 
 
 @register_rule(
     id="C10",
     name="Rounded corners",
-    description="Validates <rect> corner rounding (min 6px).",
+    description="Validates 90° corner rounding (min 6px).",
     outcomes=C10Outcomes
 )
 def rule_rounded_corners(ctx: CheckContext, max_speed: Speed) -> List[Finding]:
     if max_speed < Speed.MEDIUM or ctx.xml_tree is None:
         return []
 
-    findings: List[Finding] = []
+    unrounded = False
 
     for el in ctx.xml_tree.iter():
         tag = el.tag.split('}')[-1]
@@ -685,95 +1558,1163 @@ def rule_rounded_corners(ctx: CheckContext, max_speed: Speed) -> List[Finding]:
             continue
 
         if val < 6:
-            findings.append(Finding(C10Outcomes.UNROUNDED, {"value": val}))
+            unrounded = True
 
-    return findings
+    # Stage 2 runs only when stage 1 found nothing.
+    if not unrounded and max_speed >= Speed.SLOW and ctx.svg_doc is not None:
+        unrounded = bool(_c10_analyze(ctx.svg_doc))
+
+    return [Finding(C10Outcomes.UNROUNDED)] if unrounded else []
 
 
 # --- Quality Rules ---
 
+_Q01_MIN_DIFF = 4.0
+_Q01_PAIR_DIST = 1.0
+
+
+def _q01_eligible(el) -> bool:
+    """Every stroked shape participates, including closed primitives."""
+    tag = el.__class__.__name__
+    if tag in ('Rect', 'Circle', 'Ellipse', 'Polygon',
+               'Line', 'SimpleLine', 'Polyline'):
+        return True
+    return isinstance(el, SVGPath)
+
+
+def _q01_collect(svg) -> tuple[dict, dict]:
+    """Group sampled segments by stroke width: (thin candidates, separators)."""
+    widths: dict = {}
+    separators: dict = {}
+
+    for index, el in enumerate(svg.elements()):
+        if isinstance(el, SVG) or not _q01_eligible(el):
+            continue
+        try:
+            sw = float(el.values.get('stroke-width', 0) or 0)
+        except (TypeError, ValueError):
+            sw = 0.0
+        if not sw:
+            continue
+
+        _ends, segments = _c08_collect(el, index)
+        if not segments:
+            continue
+
+        for sid, points, _seg_sw, _start, _end, bbox, length in segments:
+            entry = (sid, points, bbox, length)
+            separators.setdefault(sw, []).append(entry)
+            widths.setdefault(sw, []).append(entry)
+
+    return widths, separators
+
+
+def _q01_min_distance(items_a, items_b) -> float:
+    best = math.inf
+    for _sid_a, points_a, _bbox_a, _len_a in items_a:
+        for _sid_b, points_b, _bbox_b, _len_b in items_b:
+            for pa in points_a:
+                for pb in points_b:
+                    d = math.hypot(pa[0] - pb[0], pa[1] - pb[1])
+                    if d < best:
+                        best = d
+    return best
+
+
+def _q01_direction(points):
+    if len(points) < 2:
+        return None
+    dx = points[-1][0] - points[0][0]
+    dy = points[-1][1] - points[0][1]
+    norm = math.hypot(dx, dy)
+    if not norm:
+        return None
+    return dx / norm, dy / norm
+
+
+def _q01_parallel(a, b, tol=35.0) -> bool:
+    da, db = _q01_direction(a), _q01_direction(b)
+    if da is None or db is None:
+        return False
+    cos = abs(da[0] * db[0] + da[1] * db[1])
+    return math.degrees(math.acos(max(-1.0, min(1.0, cos)))) <= tol
+
+
+def _q01_side_by_side(bbox_a, bbox_b, direction) -> bool:
+    """True when the pair is offset across the stroke, not continued end-to-end."""
+    ca = ((bbox_a[0] + bbox_a[2]) / 2, (bbox_a[1] + bbox_a[3]) / 2)
+    cb = ((bbox_b[0] + bbox_b[2]) / 2, (bbox_b[1] + bbox_b[3]) / 2)
+    mx, my = cb[0] - ca[0], cb[1] - ca[1]
+    along = abs(mx * direction[0] + my * direction[1])
+    across = abs(mx * -direction[1] + my * direction[0])
+    return across > along and across >= 1.0
+
+
+def _q01_is_dot(items, sw) -> bool:
+    """Thin subpaths form compact point-like clusters (at least two each)."""
+    if len(items) < 2:
+        return False
+    limit = sw * 4
+    subpaths = {}
+    for sid, _points, bbox, length in items:
+        key = (sid // 1000000, (sid % 1000000) // 1000)
+        box = subpaths.setdefault(key, [bbox[0], bbox[1], bbox[2], bbox[3], 0.0])
+        box[0] = min(box[0], bbox[0])
+        box[1] = min(box[1], bbox[1])
+        box[2] = max(box[2], bbox[2])
+        box[3] = max(box[3], bbox[3])
+        box[4] = max(box[4], length)
+
+    keys = list(subpaths)
+    parent = {key: key for key in keys}
+
+    def find(key):
+        while parent[key] != key:
+            parent[key] = parent[parent[key]]
+            key = parent[key]
+        return key
+
+    for i, a in enumerate(keys):
+        for b in keys[i + 1:]:
+            ba, bb = subpaths[a], subpaths[b]
+            if (ba[0] <= bb[2] + sw and bb[0] <= ba[2] + sw and
+                    ba[1] <= bb[3] + sw and bb[1] <= ba[3] + sw):
+                parent[find(a)] = find(b)
+
+    clusters = {}
+    for key in keys:
+        clusters.setdefault(find(key), []).append(key)
+
+    for members in clusters.values():
+        if len(members) < 2:
+            return False
+        boxes = [subpaths[key] for key in members]
+        if any(box[4] > limit for box in boxes):
+            return False
+        min_x = min(box[0] for box in boxes)
+        min_y = min(box[1] for box in boxes)
+        max_x = max(box[2] for box in boxes)
+        max_y = max(box[3] for box in boxes)
+        if math.hypot(max_x - min_x, max_y - min_y) > limit:
+            return False
+    return True
+
+
+def _q01_is_paired(items, sw) -> bool:
+    """Two parallel thin strokes from different subpaths that continue each other."""
+    for i, (sid_a, points_a, bbox_a, len_a) in enumerate(items):
+        for sid_b, points_b, bbox_b, len_b in items[i + 1:]:
+            owner_a, sub_a = sid_a // 1000000, (sid_a % 1000000) // 1000
+            owner_b, sub_b = sid_b // 1000000, (sid_b % 1000000) // 1000
+            if (owner_a, sub_a) == (owner_b, sub_b):
+                continue
+            if len_a < 1 or len_b < 1:
+                continue
+            if max(len_a, len_b) > sw * 4:
+                continue
+            if max(len_a, len_b) / min(len_a, len_b) > 1.5:
+                continue
+            if not _q01_parallel(points_a, points_b):
+                continue
+            direction = _q01_direction(points_a)
+            if direction is None or not _q01_side_by_side(
+                    bbox_a, bbox_b, direction):
+                continue
+            if (bbox_a[2] < bbox_b[0] - _Q01_PAIR_DIST or
+                    bbox_b[2] < bbox_a[0] - _Q01_PAIR_DIST or
+                    bbox_a[3] < bbox_b[1] - _Q01_PAIR_DIST or
+                    bbox_b[3] < bbox_a[1] - _Q01_PAIR_DIST):
+                continue
+            if _q01_min_distance(
+                    [items[i]], [(sid_b, points_b, bbox_b, len_b)]) <= max(
+                    _Q01_PAIR_DIST, sw / 2):
+                return True
+    return False
+
+
 class Q01Outcomes:
     STROKE_DIFF = Outcome(
-        "STROKE_DIFF", "Large stroke weight difference",
-        "adjacent strokes: {thin} / {core} px"
+        "STROKE_DIFF", "Stroke weight jump",
+        "stroke weight jump: {thin} / {core} px"
     )
 
 
-@register_rule(id="Q01", name="Adjacent stroke weight", outcomes=Q01Outcomes,
-               description="Checks for large differences in stroke weights between core lines and thin lines.",
+@register_rule(id="Q01", name="Stroke weight jumps", outcomes=Q01Outcomes,
+               description="Checks for large differences between adjacent stroke weights; intermediate lines, point-like details and paired transitions are allowed.",
                category="Quality")
 def rule_adjacent_stroke_weight(ctx: CheckContext, max_speed: Speed) -> List[Finding]:
     if max_speed < Speed.SLOW or ctx.svg_doc is None:
         return []
 
-    svg = ctx.svg_doc
-    line_strokes = []
-
-    for el in svg.elements():
-        if isinstance(el, SVG):
-            continue
-
-        try:
-            sw = float(el.values.get('stroke-width', 0) or 0)
-        except (TypeError, ValueError):
-            sw = 0.0
-        if sw == 0:
-            continue
-
-        tag = el.__class__.__name__
-
-        # Closed shapes are allowed to be thinner than the core stroke.
-        if tag in ('Rect', 'Circle', 'Ellipse'):
-            continue
-
-        if tag in ('Line', 'Polyline'):
-            line_strokes.append(sw)
-            continue
-
-        if isinstance(el, SVGPath):
-            for _segs, is_closed in _path_subpaths(el):
-                if not is_closed:
-                    line_strokes.append(sw)
-
-    if not line_strokes:
+    widths, separators = _q01_collect(ctx.svg_doc)
+    if not widths:
         return []
 
-    core = max(line_strokes)
-    findings = []
-    seen = set()
+    core = max(widths)
+    findings: List[Finding] = []
 
-    for thin in line_strokes:
-        if core - thin >= 4 and thin not in seen:
-            seen.add(thin)
-            findings.append(Finding(Q01Outcomes.STROKE_DIFF, {
-                "thin": _fmt_size(thin),
-                "core": _fmt_size(core),
-            }, Status.FAIL))
+    for thin in sorted(widths):
+        if core - thin < _Q01_MIN_DIFF:
+            continue
+
+        core_dist = _q01_min_distance(widths[thin], widths[core])
+
+        # An intermediate stroke close to both sides separates the thin
+        # stroke from the core, so it is not an adjacent difference.
+        separated = False
+        for middle in sorted(separators):
+            if not thin < middle < core:
+                continue
+            if middle - thin >= _Q01_MIN_DIFF:
+                continue
+            middle_dist = _q01_min_distance(widths[thin], separators[middle])
+            if middle_dist >= core_dist:
+                continue
+            middle_core_dist = _q01_min_distance(
+                separators[middle], widths[core])
+            if middle_dist + middle_core_dist < core_dist * 0.75:
+                continue
+            separated = True
+            break
+
+        if separated or _q01_is_dot(widths[thin], thin):
+            continue
+
+        paired = _q01_is_paired(widths[thin], thin)
+        status = Status.WARN if paired and core_dist >= thin * 2 else Status.FAIL
+        findings.append(Finding(Q01Outcomes.STROKE_DIFF, {
+            "thin": _fmt_size(thin),
+            "core": _fmt_size(core),
+        }, status))
 
     return findings
 
 
-@register_rule(id="Q02", name="Black spots", outcomes={},
-               description="Detects unintentional black spots from overlapping paths.",
+_Q02_MIN_RADIUS = 15.0
+_Q02_SCALE = 2
+_Q02_CANVAS = 192
+_Q02_W = _Q02_CANVAS * _Q02_SCALE
+_Q02_SAMPLE_STEP = 2.0
+_Q02_ORTHO = 1.0
+_Q02_DIAG = math.sqrt(2.0)
+_Q02_INF = 1e9
+_Q02_OFFSETS: Dict[int, list] = {}
+
+
+def _q02_disk_offsets(radius: float) -> list:
+    key = int(round(radius))
+    if key not in _Q02_OFFSETS:
+        rr = key * key
+        _Q02_OFFSETS[key] = [
+            (dx, dy)
+            for dy in range(-key, key + 1)
+            for dx in range(-key, key + 1)
+            if dx * dx + dy * dy <= rr
+        ]
+    return _Q02_OFFSETS[key]
+
+
+def _q02_rasterize(svg) -> bytearray:
+    """Rasterize strokes once with 2x supersampling."""
+    mask = bytearray(_Q02_W * _Q02_W)
+    for index, el in enumerate(svg.elements()):
+        if isinstance(el, SVG):
+            continue
+        _ends, segments = _c08_collect(el, index)
+        for _sid, points, sw, _c_start, _c_end, _bbox, _length in segments:
+            if sw <= 0:
+                continue
+            offsets = _q02_disk_offsets(sw / 2 * _Q02_SCALE)
+            for p, q in zip(points, points[1:]):
+                ax, ay = p[0], p[1]
+                bx, by = q[0], q[1]
+                dist = math.hypot(bx - ax, by - ay)
+                n = max(1, math.ceil(dist / _Q02_SAMPLE_STEP))
+                for k in range(n + 1):
+                    t = k / n
+                    x = int(round((ax + (bx - ax) * t) * _Q02_SCALE))
+                    y = int(round((ay + (by - ay) * t) * _Q02_SCALE))
+                    for dx, dy in offsets:
+                        px, py = x + dx, y + dy
+                        if 0 <= px < _Q02_W and 0 <= py < _Q02_W:
+                            mask[py * _Q02_W + px] = 1
+    return mask
+
+
+def _q02_distance_to_white(mask: bytearray) -> list:
+    """Chamfer distance in cells from each black pixel to nearest white pixel."""
+    dist = [0.0 if not mask[i] else _Q02_INF
+            for i in range(_Q02_W * _Q02_W)]
+
+    for y in range(_Q02_W):
+        row = y * _Q02_W
+        for x in range(_Q02_W):
+            i = row + x
+            if not mask[i]:
+                continue
+            best = dist[i]
+            if x and dist[i - 1] + _Q02_ORTHO < best:
+                best = dist[i - 1] + _Q02_ORTHO
+            if y:
+                up = i - _Q02_W
+                if dist[up] + _Q02_ORTHO < best:
+                    best = dist[up] + _Q02_ORTHO
+                if x and dist[up - 1] + _Q02_DIAG < best:
+                    best = dist[up - 1] + _Q02_DIAG
+                if x < _Q02_W - 1 and dist[up + 1] + _Q02_DIAG < best:
+                    best = dist[up + 1] + _Q02_DIAG
+            dist[i] = best
+
+    for y in range(_Q02_W - 1, -1, -1):
+        row = y * _Q02_W
+        for x in range(_Q02_W - 1, -1, -1):
+            i = row + x
+            if not mask[i]:
+                continue
+            best = dist[i]
+            if x < _Q02_W - 1 and dist[i + 1] + _Q02_ORTHO < best:
+                best = dist[i + 1] + _Q02_ORTHO
+            if y < _Q02_W - 1:
+                down = i + _Q02_W
+                if dist[down] + _Q02_ORTHO < best:
+                    best = dist[down] + _Q02_ORTHO
+                if x and dist[down - 1] + _Q02_DIAG < best:
+                    best = dist[down - 1] + _Q02_DIAG
+                if x < _Q02_W - 1 and dist[down + 1] + _Q02_DIAG < best:
+                    best = dist[down + 1] + _Q02_DIAG
+            dist[i] = best
+
+    return dist
+
+
+def _q02_max_inscribed_radius(svg) -> float:
+    return max(_q02_distance_to_white(_q02_rasterize(svg))) / _Q02_SCALE
+
+
+class Q02Outcomes:
+    BLACK_SPOT = Outcome("BLACK_SPOT", "Black spot", "black spots: reduce")
+
+
+@register_rule(id="Q02", name="Black spots", outcomes=Q02Outcomes,
+               description="Flags solid black spots that should be reduced where possible.",
                category="Quality")
-def rule_placeholder_black_spots(ctx: CheckContext, max_speed: Speed) -> List[Finding]:
-    """Quality: [Placeholder] Detects unintentional black spots from overlapping paths."""
+def rule_black_spots(ctx: CheckContext, max_speed: Speed) -> List[Finding]:
+    if max_speed < Speed.SLOW or ctx.svg_doc is None:
+        return []
+
+    radius = _q02_max_inscribed_radius(ctx.svg_doc)
+    if radius >= _Q02_MIN_RADIUS:
+        return [Finding(Q02Outcomes.BLACK_SPOT,
+                        {"radius": _fmt_size(radius)}, Status.REVIEW)]
     return []
 
 
-@register_rule(id="Q03", name="Strokes too close", outcomes={},
-               description="Checks for strokes that are too close to each other.",
+# --- Q03: density (lines too close) ---
+_Q03_SCALE = 2
+_Q03_CANVAS = 192
+_Q03_W = _Q03_CANVAS * _Q03_SCALE
+_Q03_MIN_CLEAR = 8.0
+_Q03_MIN_RADIUS_CELLS = int(_Q03_MIN_CLEAR / 2 * _Q03_SCALE)
+_Q03_CLUSTER_RADIUS = 12 * _Q03_SCALE
+_Q03_INF = 1e9
+_Q03_ANGLE_STEP = 1.0
+_Q03_MIN_FIT_CLEAR = 2.0  # cells (1 px) of slack around a fitting 8x8 square
+_Q03_LOCAL_FIT_RADIUS = 9.0  # px: look for a fit around a peak
+_Q03_DEDUP_DIST = 14.0  # px: nearby peaks in one white region are one problem
+# Stage 4: sub-pixel slivers between different ink components.  These are
+# below the stage-0 local-maximum threshold, but are real white gaps.
+_Q03_SLIVER_MAX_D = 1  # cells: widest half-gap considered (1 px)
+_Q03_SLIVER_OPPOSITE_SUM = 3  # cells: ink-to-ink distance across the sliver
+_Q03_SLIVER_MIN_CELLS = 6  # cells: ignore single-cell raster notches
+_Q03_ENABLED_STAGES = {0, 1, 2, 3, 4}
+_Q03_DIRS = [(1, 0), (1, 1), (0, 1), (-1, 1),
+             (-1, 0), (-1, -1), (0, -1), (1, -1)]
+_Q03_H = _Q03_MIN_RADIUS_CELLS
+_Q03_BASE = [-_Q03_H + 2 * _Q03_H * i / 8 for i in range(9)]
+
+# Any gap below 8 px has a point whose nearest-ink distance is < 8 cells.
+# Eight grid rays cover every direction up to 22.5 degrees; their crossing
+# distances are at most 1/cos(22.5 deg) times the perpendicular gap.
+_Q03_OPPOSITE_SUM = 2 * _Q03_MIN_RADIUS_CELLS + 2
+_Q03_OPPOSITE_LIMIT = _Q03_OPPOSITE_SUM + 4
+
+
+def _q03_build_fit_tables():
+    """Precompute rotated-square offsets once instead of on every probe."""
+    exact, floaty = [], []
+    for angle in range(90):
+        rad = math.radians(angle)
+        co, si = math.cos(rad), math.sin(rad)
+        pts = []
+        for a in _Q03_BASE:
+            for b in _Q03_BASE:
+                aco, bsi = a * co, b * si
+                asi, bco = a * si, b * co
+                pts.append((a, b, aco, bsi, asi, bco))
+        pts.sort(key=lambda p: (max(abs(p[0]), abs(p[1])),
+                                abs(p[0]) + abs(p[1])), reverse=True)
+        ix, iy, fx, fy = [], [], [], []
+        for a, b, aco, bsi, asi, bco in pts:
+            off = (int(round(aco - bsi)), int(round(asi + bco)))
+            ix.append(off)
+            fx.append((aco, bsi, asi, bco))
+            if abs(a) == _Q03_H or abs(b) == _Q03_H:
+                iy.append(off)
+                fy.append(fx[-1])
+        exact.append((ix, iy))
+        floaty.append((fx, fy))
+    return exact, floaty
+
+
+_Q03_FIT_EXACT, _Q03_FIT_FLOAT = _q03_build_fit_tables()
+
+
+def _q03_chebyshev_to_ink(mask: bytearray) -> list:
+    """Distance in cells from each white cell to nearest ink cell (max norm)."""
+    dist = [0.0 if mask[i] else _Q03_INF for i in range(_Q03_W * _Q03_W)]
+    for y in range(_Q03_W):
+        row = y * _Q03_W
+        for x in range(_Q03_W):
+            i = row + x
+            best = dist[i]
+            if x and dist[i - 1] < _Q03_INF and dist[i - 1] + 1 < best:
+                best = dist[i - 1] + 1
+            if y:
+                up = i - _Q03_W
+                if dist[up] < _Q03_INF and dist[up] + 1 < best:
+                    best = dist[up] + 1
+                if x and dist[up - 1] < _Q03_INF and dist[up - 1] + 1 < best:
+                    best = dist[up - 1] + 1
+                if (x < _Q03_W - 1 and dist[up + 1] < _Q03_INF and
+                        dist[up + 1] + 1 < best):
+                    best = dist[up + 1] + 1
+            dist[i] = best if best < _Q03_INF else _Q03_INF
+    for y in range(_Q03_W - 1, -1, -1):
+        row = y * _Q03_W
+        for x in range(_Q03_W - 1, -1, -1):
+            i = row + x
+            if dist[i] == 0:
+                continue
+            best = dist[i]
+            if x < _Q03_W - 1 and dist[i + 1] < _Q03_INF and dist[i + 1] + 1 < best:
+                best = dist[i + 1] + 1
+            if y < _Q03_W - 1:
+                down = i + _Q03_W
+                if dist[down] < _Q03_INF and dist[down] + 1 < best:
+                    best = dist[down] + 1
+                if x and dist[down - 1] < _Q03_INF and dist[down - 1] + 1 < best:
+                    best = dist[down - 1] + 1
+                if (x < _Q03_W - 1 and dist[down + 1] < _Q03_INF and
+                        dist[down + 1] + 1 < best):
+                    best = dist[down + 1] + 1
+            dist[i] = best if best < _Q03_INF else _Q03_INF
+    return dist
+
+
+def _q03_has_opposite_ink(mask: bytearray, x: int, y: int, d: float) -> bool:
+    """True when ink bounds the pocket from at least two opposite sides."""
+    hits = []
+    for dx, dy in _Q03_DIRS:
+        found = False
+        for radius in (max(1, int(d) - 1), int(d), int(d) + 1, int(d) + 2):
+            px, py = x + dx * radius, y + dy * radius
+            if 0 <= px < _Q03_W and 0 <= py < _Q03_W and mask[py * _Q03_W + px]:
+                found = True
+                break
+        hits.append(found)
+    return any(hits[i] and hits[i + 4] for i in range(4))
+
+
+def _q03_local_maxima(mask: bytearray, dist: list) -> list:
+    """Fast heuristic peaks; stage 0 confirms them with a guaranteed probe."""
+    peaks = []
+    for y in range(1, _Q03_W - 1):
+        row = y * _Q03_W
+        for x in range(1, _Q03_W - 1):
+            i = row + x
+            d = dist[i]
+            if not 2 <= d < _Q03_MIN_RADIUS_CELLS:
+                continue
+            is_peak = True
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    if dist[i + dy * _Q03_W + dx] > d:
+                        is_peak = False
+                        break
+                if not is_peak:
+                    break
+            if is_peak and _q03_has_opposite_ink(mask, x, y, d):
+                peaks.append((x, y, d))
+    return peaks
+
+
+def _q03_cluster_peaks(peaks: list) -> list:
+    clusters = []
+    for x, y, d in peaks:
+        for cluster in clusters:
+            if math.hypot(x - cluster['x'], y - cluster['y']) <= _Q03_CLUSTER_RADIUS:
+                cluster['xs'].append(x)
+                cluster['ys'].append(y)
+                cluster['x'] = sum(cluster['xs']) / len(cluster['xs'])
+                cluster['y'] = sum(cluster['ys']) / len(cluster['ys'])
+                cluster['d'] = max(cluster['d'], d)
+                break
+        else:
+            clusters.append({'x': float(x), 'y': float(y), 'd': d,
+                             'px': x, 'py': y,
+                             'xs': [x], 'ys': [y]})
+    return clusters
+
+
+def _q03_ray_ink(mask: bytearray, x: int, y: int,
+                 dx: int, dy: int, limit: int) -> int | None:
+    """Distance from (x,y) to the first ink cell along one grid ray."""
+    for radius in range(1, limit + 1):
+        px, py = x + dx * radius, y + dy * radius
+        if not (0 <= px < _Q03_W and 0 <= py < _Q03_W):
+            return None
+        if mask[py * _Q03_W + px]:
+            return radius
+    return None
+
+
+def _q03_ray_label(mask: bytearray, ids: list, x: int, y: int,
+                   dx: int, dy: int, limit: int):
+    """Nearest ink component and distance along one grid ray."""
+    for radius in range(1, limit + 1):
+        px, py = x + dx * radius, y + dy * radius
+        if not (0 <= px < _Q03_W and 0 <= py < _Q03_W):
+            return None
+        i = py * _Q03_W + px
+        if mask[i]:
+            return ids[i], radius
+    return None
+
+
+def _q03_opposite_gap(mask: bytearray, x: int, y: int) -> int | None:
+    """Smallest ink-to-ink distance across (x,y) along opposite grid rays."""
+    best = None
+    for i in range(4):
+        near = _q03_ray_ink(mask, x, y, *_Q03_DIRS[i], _Q03_OPPOSITE_LIMIT)
+        far = _q03_ray_ink(mask, x, y, *_Q03_DIRS[i + 4], _Q03_OPPOSITE_LIMIT)
+        if near is None or far is None:
+            continue
+        total = near + far
+        if best is None or total < best:
+            best = total
+    return best
+
+
+def _q03_cluster_candidates(cells: list) -> list:
+    """Group candidate cells; keep the widest cell of each pocket as anchor."""
+    clusters = []
+    for x, y, d in cells:
+        for cluster in clusters:
+            if math.hypot(x - cluster['px'], y - cluster['py']) <= _Q03_CLUSTER_RADIUS:
+                cluster['xs'].append(x)
+                cluster['ys'].append(y)
+                if d > cluster['d']:
+                    cluster['d'] = d
+                    cluster['px'] = x
+                    cluster['py'] = y
+                break
+        else:
+            clusters.append({'x': float(x), 'y': float(y), 'd': d,
+                             'px': x, 'py': y,
+                             'xs': [x], 'ys': [y]})
+    for cluster in clusters:
+        cluster['x'] = float(cluster['px'])
+        cluster['y'] = float(cluster['py'])
+    return clusters
+
+
+def _q03_sliver_cells(mask: bytearray, dist: list, ids: list) -> list:
+    """White cells in sub-pixel gaps between two different ink components."""
+    cells = []
+    for y in range(1, _Q03_W - 1):
+        row = y * _Q03_W
+        for x in range(1, _Q03_W - 1):
+            i = row + x
+            if mask[i] or dist[i] > _Q03_SLIVER_MAX_D:
+                continue
+            rays = [_q03_ray_label(mask, ids, x, y, dx, dy,
+                                   _Q03_SLIVER_OPPOSITE_SUM)
+                    for dx, dy in _Q03_DIRS]
+            for k in range(4):
+                near, far = rays[k], rays[k + 4]
+                if (near is not None and far is not None and
+                        near[0] != far[0] and
+                        near[1] + far[1] <= _Q03_SLIVER_OPPOSITE_SUM):
+                    cells.append((x, y, dist[i]))
+                    break
+    return cells
+
+
+def _q03_white_components(mask: bytearray, dist: list,
+                          seeds=None) -> list:
+    """Connected white regions with their max square radius and border flag."""
+    seen = bytearray(_Q03_W * _Q03_W)
+    comps = []
+    if seeds is None:
+        seeds = range(_Q03_W * _Q03_W)
+    for start in seeds:
+        if mask[start] or seen[start]:
+            continue
+        stack = [start]
+        seen[start] = 1
+        cells = []
+        touches_border = False
+        max_d = 0.0
+        while stack:
+            i = stack.pop()
+            cells.append(i)
+            d = dist[i]
+            if d > max_d:
+                max_d = d
+            x, y = i % _Q03_W, i // _Q03_W
+            if x == 0 or x == _Q03_W - 1 or y == 0 or y == _Q03_W - 1:
+                touches_border = True
+            for k in (i - 1 if x else -1,
+                      i + 1 if x < _Q03_W - 1 else -1,
+                      i - _Q03_W if y else -1,
+                      i + _Q03_W if y < _Q03_W - 1 else -1):
+                if k >= 0 and not seen[k] and not mask[k]:
+                    seen[k] = 1
+                    stack.append(k)
+        comps.append((cells, max_d, touches_border))
+    return comps
+
+
+def _q03_square_fits(mask: bytearray, x: float, y: float,
+                     h: float = _Q03_MIN_RADIUS_CELLS,
+                     dist: list | None = None) -> tuple[bool, float]:
+    """Can a square of radius h cells fit at (x,y)? Return fit and clearance."""
+    if h == _Q03_H and x == int(x) and y == int(y):
+        xi, yi = int(x), int(y)
+        for points, border in _Q03_FIT_EXACT:
+            ok = True
+            for dx, dy in points:
+                px, py = xi + dx, yi + dy
+                if (not 0 <= px < _Q03_W or not 0 <= py < _Q03_W or
+                        mask[py * _Q03_W + px]):
+                    ok = False
+                    break
+            if ok:
+                clearance = (min(dist[(yi + dy) * _Q03_W + xi + dx]
+                                 for dx, dy in border) if dist else 0.0)
+                return True, clearance
+        return False, 0.0
+
+    if h == _Q03_H:
+        for points, border in _Q03_FIT_FLOAT:
+            ok = True
+            for aco, bsi, asi, bco in points:
+                px = int(round(x + aco - bsi))
+                py = int(round(y + asi + bco))
+                if (not 0 <= px < _Q03_W or not 0 <= py < _Q03_W or
+                        mask[py * _Q03_W + px]):
+                    ok = False
+                    break
+            if ok:
+                if dist:
+                    clearance = min(
+                        dist[int(round(y + asi + bco)) * _Q03_W +
+                             int(round(x + aco - bsi))]
+                        for aco, bsi, asi, bco in border)
+                else:
+                    clearance = 0.0
+                return True, clearance
+        return False, 0.0
+
+    offsets = [-h + 2 * h * i / 8 for i in range(9)]
+    angle = 0.0
+    while angle < 90.0:
+        rad = math.radians(angle)
+        co, si = math.cos(rad), math.sin(rad)
+        points = []
+        ok = True
+        for a in offsets:
+            for b in offsets:
+                px = int(round(x + a * co - b * si))
+                py = int(round(y + a * si + b * co))
+                if (not 0 <= px < _Q03_W or not 0 <= py < _Q03_W or
+                        mask[py * _Q03_W + px]):
+                    ok = False
+                    break
+                if abs(a) == h or abs(b) == h:
+                    points.append(py * _Q03_W + px)
+            if not ok:
+                break
+        if ok:
+            clearance = min(dist[i] for i in points) if dist else 0.0
+            return True, clearance
+        angle += _Q03_ANGLE_STEP
+    return False, 0.0
+
+
+def _q03_best_fit_clearance(mask: bytearray, dist: list, c: dict,
+                            radius: float = 5.0) -> float:
+    """Best clearance of an 8x8 square near the tightest point."""
+    r = int(radius * _Q03_SCALE)
+    xg = int(round(c['x']))
+    yg = int(round(c['y']))
+    best = 0.0
+    for y in range(max(0, yg - r), min(_Q03_W, yg + r + 1)):
+        row = y * _Q03_W
+        for x in range(max(0, xg - r), min(_Q03_W, xg + r + 1)):
+            if dist[row + x] <= 2:
+                continue
+            fits, clearance = _q03_square_fits(mask, x, y, dist=dist)
+            if fits and clearance > best:
+                best = clearance
+    return best
+
+
+def _q03_hole_has_fit(mask: bytearray, dist: list, cells: list) -> bool:
+    """Can a rotated 8x8 square fit anywhere inside an enclosed hole?"""
+    for i in cells:
+        if dist[i] <= 2:
+            continue
+        x, y = i % _Q03_W, i // _Q03_W
+        fits, clearance = _q03_square_fits(mask, x, y, dist=dist)
+        if fits and clearance >= 1:
+            return True
+    return False
+
+
+def _q03_ink_components(mask: bytearray) -> tuple[list, int]:
+    """Label connected ink components with 8-connectivity."""
+    ids = [-1] * (_Q03_W * _Q03_W)
+    seen = bytearray(_Q03_W * _Q03_W)
+    count = 0
+    for start in range(_Q03_W * _Q03_W):
+        if not mask[start] or seen[start]:
+            continue
+        stack = [start]
+        seen[start] = 1
+        while stack:
+            i = stack.pop()
+            ids[i] = count
+            x, y = i % _Q03_W, i // _Q03_W
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dx == dy == 0:
+                        continue
+                    nx, ny = x + dx, y + dy
+                    if 0 <= nx < _Q03_W and 0 <= ny < _Q03_W:
+                        k = ny * _Q03_W + nx
+                        if mask[k] and not seen[k]:
+                            seen[k] = 1
+                            stack.append(k)
+        count += 1
+    return ids, count
+
+
+def _q03_adjacent_components(mask: bytearray, ids: list, c: dict) -> list:
+    """Ink components facing the tightest point of a pocket."""
+    found = []
+    for dx, dy in _Q03_DIRS:
+        hit = None
+        for radius in (int(c['d']) + 1, int(c['d']) + 2, int(c['d']) + 3):
+            px = int(round(c['x'])) + dx * radius
+            py = int(round(c['y'])) + dy * radius
+            if 0 <= px < _Q03_W and 0 <= py < _Q03_W and mask[py * _Q03_W + px]:
+                hit = ids[py * _Q03_W + px]
+                break
+        if hit is not None and hit not in found:
+            found.append(hit)
+    return found
+
+
+def _q03_finding(c: dict) -> tuple:
+    return (c['d'] * 2 / _Q03_SCALE,
+            (round(c['x'] / _Q03_SCALE, 1), round(c['y'] / _Q03_SCALE, 1)))
+
+
+def _q03_guaranteed_cells(mask: bytearray, dist: list, stop_early: bool):
+    """White cells that provably sit between ink less than 8 px apart."""
+    cells = []
+    for y in range(_Q03_W):
+        row = y * _Q03_W
+        for x in range(_Q03_W):
+            i = row + x
+            if mask[i] or dist[i] > _Q03_MIN_RADIUS_CELLS:
+                continue
+            gap_across = _q03_opposite_gap(mask, x, y)
+            if gap_across is None or gap_across > _Q03_OPPOSITE_SUM:
+                continue
+            if stop_early:
+                return [(x, y, dist[i])]
+            cells.append((x, y, dist[i]))
+    return cells
+
+
+def _q03_stage0_candidates(mask: bytearray, dist: list) -> list:
+    """Stage 0: guaranteed gate; local maxima preferred when present."""
+    peaks = _q03_local_maxima(mask, dist)
+    if stop := _q03_guaranteed_cells(mask, dist, stop_early=bool(peaks)):
+        if peaks:
+            return _q03_cluster_peaks(peaks)
+        return _q03_cluster_candidates(stop)
+    return []
+
+
+def _q03_zone_index(mask: bytearray, dist: list) -> tuple:
+    """Map every white cell to its region; mark regions with no 8x8 fit."""
+    comps = _q03_white_components(mask, dist)
+    owner = [-1] * (_Q03_W * _Q03_W)
+    bad = set()
+    for cid, (cells, max_d, touches_border) in enumerate(comps):
+        for i in cells:
+            owner[i] = cid
+        if touches_border or len(cells) <= 20:
+            continue
+        if max_d < _Q03_MIN_RADIUS_CELLS and not _q03_hole_has_fit(mask, dist, cells):
+            bad.add(cid)
+    return comps, owner, bad
+
+
+def _q03_stage1_zones(clusters: list, comps: list, owner: list,
+                      bad: set, dist: list) -> tuple:
+    """Stage 1: report tight spots in enclosed zones without a fitting square."""
+    findings = []
+    covered = set()
+    for c in clusters:
+        cid = owner[c['py'] * _Q03_W + c['px']]
+        if cid in bad:
+            findings.append((_q03_finding(c), cid))
+            covered.add(cid)
+    for cid in sorted(bad - covered):
+        cells, _max_d, _tb = comps[cid]
+        i = max(cells, key=lambda k: dist[k])
+        c = {'d': dist[i], 'x': float(i % _Q03_W), 'y': float(i // _Q03_W)}
+        findings.append((_q03_finding(c), cid))
+    return findings
+
+
+def _q03_stage2_open(mask: bytearray, dist: list, c: dict, ink_info) -> bool:
+    """Stage 2: is a contour gap a sustained channel rather than a wedge?"""
+    if c['d'] < 2 * _Q03_SCALE:
+        return False
+    x0, x1 = min(c['xs']), max(c['xs'])
+    y0, y1 = min(c['ys']), max(c['ys'])
+    plateau = sum(
+        1 for y in range(y0, y1 + 1) for x in range(x0, x1 + 1)
+        if not mask[y * _Q03_W + x] and dist[y * _Q03_W + x] >= c['d'] - 1
+    )
+    if plateau < 12 * _Q03_SCALE:
+        return False
+    span = max(x1 - x0, y1 - y0)
+    if span < 8 * _Q03_SCALE:
+        return False
+    if (plateau >= 40 * _Q03_SCALE and
+            _q03_best_fit_clearance(mask, dist, c, 8.0) > 0):
+        return False
+    if (_q03_square_fits(mask, c['x'], c['y'], dist=dist)[0] or
+            _q03_square_fits(mask, c['px'], c['py'], dist=dist)[0]):
+        return False
+    ids, sizes, total_ink = ink_info()
+    adjacent = _q03_adjacent_components(mask, ids, c)
+    if any(sizes[label] > 0.6 * total_ink for label in adjacent):
+        return False
+    radii = [dist[y * _Q03_W + x] for x, y in zip(c['xs'], c['ys'])]
+    if len(adjacent) == 1:
+        if max(radii) - min(radii) > 1.0:
+            return False
+        if _q03_best_fit_clearance(mask, dist, c) > 0:
+            return False
+    else:
+        near = _q03_best_fit_clearance(mask, dist, c)
+        wide = _q03_best_fit_clearance(mask, dist, c, 8.0)
+        if near >= _Q03_MIN_FIT_CLEAR or (near >= 1 and wide <= 3):
+            return False
+    return True
+
+
+def _q03_stage3_enclosed(mask: bytearray, dist: list, c: dict,
+                         cells: list, max_d: float) -> bool:
+    """Stage 3: a tight spot in a fitting zone is a wedge near the peak."""
+    # A one- or two-cell white pocket is a rasterization pinhole inside solid
+    # ink, not a gap between lines.  Real stage-3 findings are larger zones.
+    if len(cells) <= 2:
+        return False
+    if (_q03_square_fits(mask, c['x'], c['y'], dist=dist)[0] or
+            _q03_square_fits(mask, c['px'], c['py'], dist=dist)[0]):
+        return False
+    if len(cells) <= 1500:
+        return max_d < _Q03_MIN_RADIUS_CELLS and not _q03_hole_has_fit(mask, dist, cells)
+
+    # Large zone: wedge vs intrusion is ambiguous from local fit radius alone.
+    return False
+
+
+def _q03_dedup(out):
+    deduped = []
+    for finding, region in sorted(out, reverse=True):
+        (gap, center) = finding
+        if any(region == other and
+               math.hypot(center[0] - other_center[0],
+                          center[1] - other_center[1]) <= _Q03_DEDUP_DIST
+               for (_, other_center), other in deduped):
+            continue
+        deduped.append((finding, region))
+    return [finding for finding, _ in deduped]
+
+
+def _q03_analyze(svg) -> list:
+    """Return Q03 pockets as (gap_px, (x_px, y_px)); all stages are active."""
+    mask = _q02_rasterize(svg)
+    dist = _q03_chebyshev_to_ink(mask)
+
+    clusters = [c for c in _q03_stage0_candidates(mask, dist)
+                if c['d'] < _Q03_MIN_RADIUS_CELLS]
+
+    if clusters:
+        comps, owner, bad = _q03_zone_index(mask, dist)
+        ink_cache = None
+
+        def ink_info():
+            nonlocal ink_cache
+            if ink_cache is None:
+                ids, count = _q03_ink_components(mask)
+                sizes = [0] * count
+                for label in ids:
+                    if label >= 0:
+                        sizes[label] += 1
+                ink_cache = (ids, sizes, sum(sizes))
+            return ink_cache
+
+        if 1 in _Q03_ENABLED_STAGES:
+            out = _q03_stage1_zones(clusters, comps, owner, bad, dist)
+            if out:
+                return _q03_dedup(out)
+
+        for c in clusters:
+            cid = owner[c['py'] * _Q03_W + c['px']]
+            if cid < 0 or cid in bad:
+                continue
+            cells, max_d, touches_border = comps[cid]
+            if touches_border:
+                if 2 in _Q03_ENABLED_STAGES and _q03_stage2_open(mask, dist, c, ink_info):
+                    return _q03_dedup([(_q03_finding(c), cid)])
+            elif (3 in _Q03_ENABLED_STAGES and
+                  _q03_stage3_enclosed(mask, dist, c, cells, max_d)):
+                return _q03_dedup([(_q03_finding(c), cid)])
+
+    if 4 in _Q03_ENABLED_STAGES:
+        ids, _count = _q03_ink_components(mask)
+        sliver_cells = _q03_sliver_cells(mask, dist, ids)
+        slivers = [c for c in _q03_cluster_candidates(sliver_cells)
+                   if len(c['xs']) >= _Q03_SLIVER_MIN_CELLS]
+        if slivers:
+            slivers.sort(key=lambda c: (len(c['xs']), c['x'], c['y']),
+                         reverse=True)
+            return [_q03_finding(c) for c in slivers]
+    return []
+
+
+class Q03Outcomes:
+    LINES_TOO_CLOSE = Outcome("LINES_TOO_CLOSE", "Lines too close",
+                              "density: lines too close")
+
+
+@register_rule(id="Q03", name="Strokes too close", outcomes=Q03Outcomes,
+               description="Flags line gaps below 8 px.", category="Quality")
+def rule_strokes_too_close(ctx: CheckContext, max_speed: Speed) -> List[Finding]:
+    if max_speed < Speed.SLOW or ctx.svg_doc is None:
+        return []
+
+    pockets = _q03_analyze(ctx.svg_doc)
+    if not pockets:
+        return []
+
+    gap, center = pockets[0]
+    return [Finding(Q03Outcomes.LINES_TOO_CLOSE,
+                    {"gap": _fmt_size(gap),
+                     "x": _fmt_size(center[0]),
+                     "y": _fmt_size(center[1])},
+                    Status.FAIL)]
+
+
+# --- Q04: visual alignment (shape-aware) ---
+_Q04_CENTER = 96.0
+_Q04_PRIMITIVE_COVERAGE = 0.75  # share of the icon bbox a primitive must cover
+_Q04_PRIMITIVE_TOL = 0.75       # px: max(|dx|, |dy|) of a dominant primitive
+_Q04_EXCESS_TOL = 6.0           # px: offset beyond the shape's own asymmetry
+_Q04_GROSS_TOL = 14.5           # px: absolute bbox offset that is always wrong
+_Q04_SYMMETRY_NEAR = 0.3        # px: centroid~bbox; the mass justifies no shift
+_Q04_DRIFT_MIN = 0.75           # px: smaller drift is a rasterization artefact
+_Q04_DRIFT_MAX = 2.5            # px: larger drift is no longer a subtle case
+_Q04_TRACK_TOL = 2.1            # px: ink center still follows its own bbox
+_Q04_TRACK_OFFSET = 4.0         # px: bbox offset no longer excused when symmetric
+_Q04_TRACK_ASPECT = 0.85        # near-square silhouette (no wide/tall excuse)
+_Q04_FAR_OFFSET = 4.0           # px: bbox and ink both shifted the same way
+_Q04_FAR_MASS = 12.0            # px: ink center far from the canvas center
+_Q04_PINNED = 158.5             # px: axis nearly spans the canvas
+_Q04_PRIMITIVES = tuple(t for t in (Circle, Ellipse, Rect) if t is not None)
+
+
+@dataclass(frozen=True)
+class _Q04Box:
+    min_x: float
+    min_y: float
+    max_x: float
+    max_y: float
+
+
+def _q04_element_bbox(el) -> Optional[_Q04Box]:
+    """Element bbox including half of its stroke, in px."""
+    try:
+        sw = float(el.values.get('stroke-width', 0) or 0)
+    except (AttributeError, TypeError, ValueError):
+        sw = 0.0
+    try:
+        b = el.bbox()
+    except (AttributeError, TypeError):
+        return None
+    if not b:
+        return None
+    return _Q04Box(b[0] - sw / 2, b[1] - sw / 2, b[2] + sw / 2, b[3] + sw / 2)
+
+
+def _q04_overall_bbox(svg) -> Optional[_Q04Box]:
+    boxes = [_q04_element_bbox(el) for el in svg.elements()
+             if not isinstance(el, SVG)]
+    boxes = [b for b in boxes if b is not None]
+    if not boxes:
+        return None
+    return _Q04Box(min(b.min_x for b in boxes), min(b.min_y for b in boxes),
+                   max(b.max_x for b in boxes), max(b.max_y for b in boxes))
+
+
+def _q04_dominant_primitive_offset(
+        svg, whole: Optional[_Q04Box] = None) -> Optional[tuple[float, float]]:
+    """Center offset of the largest circle/ellipse/rect, in px.
+
+    Only a primitive that forms the whole silhouette counts: every other
+    element must lie inside it.  Such a symmetric shape has no optical reason
+    to leave the geometric center (e.g. the oval in mercado_libre), while a
+    circle with a tail or a stand legitimately sits off-center.
+    """
+    if not _Q04_PRIMITIVES:
+        return None
+    whole = whole or _q04_overall_bbox(svg)
+    if whole is None:
+        return None
+    width = whole.max_x - whole.min_x
+    height = whole.max_y - whole.min_y
+    if width <= 0 or height <= 0:
+        return None
+    boxes = [(el, _q04_element_bbox(el)) for el in svg.elements()
+             if not isinstance(el, SVG)]
+    boxes = [(el, b) for el, b in boxes if b is not None]
+    best: Optional[tuple[float, tuple[float, float]]] = None
+    for el, box in boxes:
+        if not isinstance(el, _Q04_PRIMITIVES):
+            continue
+        coverage = min((box.max_x - box.min_x) / width,
+                       (box.max_y - box.min_y) / height)
+        if coverage < _Q04_PRIMITIVE_COVERAGE:
+            continue
+        if any(o.min_x < box.min_x - 1 or o.max_x > box.max_x + 1 or
+               o.min_y < box.min_y - 1 or o.max_y > box.max_y + 1
+               for _, o in boxes):
+            continue
+        center = ((box.min_x + box.max_x) / 2 - _Q04_CENTER,
+                  (box.min_y + box.max_y) / 2 - _Q04_CENTER)
+        if best is None or coverage > best[0]:
+            best = (coverage, center)
+    return None if best is None else best[1]
+
+
+def _q04_ink_center(mask: bytearray) -> Optional[tuple[float, float]]:
+    sx = sy = count = 0
+    for i, ink in enumerate(mask):
+        if not ink:
+            continue
+        sx += i % _Q02_W
+        sy += i // _Q02_W
+        count += 1
+    if not count:
+        return None
+    return (sx / count / _Q02_SCALE, sy / count / _Q02_SCALE)
+
+
+def _q04_analyze(svg) -> Optional[tuple[int, float, float]]:
+    """Return (stage, dx, dy); stage 1 = hard error, stage 2 = needs a check."""
+    whole = _q04_overall_bbox(svg)
+    if whole is None:
+        return None
+    box = ((whole.min_x + whole.max_x) / 2 - _Q04_CENTER,
+           (whole.min_y + whole.max_y) / 2 - _Q04_CENTER)
+    mass = _q04_ink_center(_q02_rasterize(svg))
+    if mass is None:
+        return None
+    bx, by = box
+    mx, my = mass[0] - _Q04_CENTER, mass[1] - _Q04_CENTER
+    rel_x, rel_y = mx - bx, my - by
+    offset = max(abs(bx), abs(by))
+    asymmetry = math.hypot(rel_x, rel_y)
+    width = whole.max_x - whole.min_x
+    height = whole.max_y - whole.min_y
+    aspect = min(width, height) / max(width, height) if max(width, height) else 0.0
+
+    prim_off = _q04_dominant_primitive_offset(svg, whole)
+    if (prim_off is not None and
+            max(abs(prim_off[0]), abs(prim_off[1])) > _Q04_PRIMITIVE_TOL):
+        return 1, prim_off[0], prim_off[1]
+
+    # Allow offset only as far as the shape's own asymmetry explains; hard-flag
+    # gross absolute offsets.
+    dx_excess = abs(bx) - abs(rel_x)
+    dy_excess = abs(by) - abs(rel_y)
+    if offset > _Q04_GROSS_TOL or max(dx_excess, dy_excess) > _Q04_EXCESS_TOL:
+        return 1, bx, by
+
+    # A near-square bbox whose ink stays centered inside it has no optical
+    # reason to be shifted: the whole silhouette is simply off the center.
+    if (aspect >= _Q04_TRACK_ASPECT and offset >= _Q04_TRACK_OFFSET and
+            max(abs(rel_x), abs(rel_y)) <= _Q04_TRACK_TOL):
+        return 1, bx, by
+
+    # Both the bbox and the ink are far from the center in the same direction:
+    # that is too much shift to pass as an optical correction.
+    if ((width < _Q04_PINNED and abs(bx) >= _Q04_FAR_OFFSET and
+         abs(mx) >= _Q04_FAR_MASS) or
+            (height < _Q04_PINNED and abs(by) >= _Q04_FAR_OFFSET and
+             abs(my) >= _Q04_FAR_MASS)):
+        return 1, bx, by
+
+    if asymmetry <= _Q04_SYMMETRY_NEAR and _Q04_DRIFT_MIN < offset <= _Q04_DRIFT_MAX:
+        return 2, bx, by
+    return None
+
+
+class Q04Outcomes:
+    GEOMETRIC_OFF = Outcome("GEOMETRIC_OFF", "Icon off the geometric center",
+                            "alignment: off")
+    OPTICAL_OFF = Outcome("OPTICAL_OFF", "Alignment needs a check",
+                          "alignment: needs check")
+
+
+@register_rule(id="Q04", name="Visual alignment", outcomes=Q04Outcomes,
+               description="Checks that the visual bounding box, and any dominant "
+                           "symmetric shape, is centered; subtle drift is advisory.",
                category="Quality")
-def rule_placeholder_strokes_too_close(ctx: CheckContext, max_speed: Speed) -> List[Finding]:
-    """Quality: [Placeholder] Checks for strokes that are too close to each other."""
-    return []
+def rule_visual_alignment(ctx: CheckContext, max_speed: Speed) -> List[Finding]:
+    if max_speed < Speed.SLOW or ctx.svg_doc is None:
+        return []
 
+    result = _q04_analyze(ctx.svg_doc)
+    if result is None:
+        return []
 
-@register_rule(id="Q04", name="Visual alignment", outcomes={},
-               description="Checks for visual alignment.", category="Quality")
-def rule_placeholder_visual_alignment(ctx: CheckContext, max_speed: Speed) -> List[Finding]:
-    """Quality: [Placeholder] Checks for visual alignment instead of bounding-box alignment."""
-    return []
+    stage, _dx, _dy = result
+    if stage == 1:
+        return [Finding(Q04Outcomes.GEOMETRIC_OFF, {}, Status.FAIL)]
+    return [Finding(Q04Outcomes.OPTICAL_OFF, {}, Status.REVIEW)]
 
 
 class O01Outcomes:
@@ -927,6 +2868,12 @@ def analyze_file(filepath_str: str, max_speed: Speed,
             findings = rule_func(ctx, max_speed)
         except Exception as e:
             findings = [Finding(Outcome("EXCEPTION", "Rule Exception", str(e)), status=Status.FAIL)]
+
+        # Prefer a single fill message in reports when fill is present.
+        if rule_def.id == "C07":
+            outcome_ids = {f.outcome.id for f in findings}
+            if "HAS_FILL" in outcome_ids and "IMPLICIT_FILL" in outcome_ids:
+                findings = [f for f in findings if f.outcome.id != "IMPLICIT_FILL"]
 
         dt = (time.perf_counter() - t0) * 1000
 
