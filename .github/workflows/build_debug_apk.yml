@@ -2,9 +2,6 @@ name: Build debug APK
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - personal
   schedule:
     - cron: '0 0 * * 0'
   pull_request:
